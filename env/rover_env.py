@@ -104,4 +104,198 @@ class RoverEnv(gym.Env):
         })
 
     # ------------------------------------------------------------------ reset
-    
+    def reset(self, seed=None, options=None):
+        """Reset the environment and return the initial observation and info. Also starts new episode and picks start/goal positions if not provided in options.
+        Returns (obs, info):
+            obs (dict): initial observation
+            info (dict): initial info"""
+        super().reset(seed=seed)
+        options = options or {}
+        n = self.size
+
+        start = options.get("start")
+        goal = options.get("goal")
+        if start is None: # start near the top-left, goal near the bottom-right
+            start = tuple(int(x) for x in self.np_random.integers(2, n // 4, size=2))
+        if goal is None:
+            goal = tuple(int(x) for x in self.np_random.integers(3 * n // 4, n - 2, size=2))
+
+        if "terrain" in options: # inject a hand-made terrain (handy for tests)
+            self.terrain = options["terrain"]
+        else:
+            self.terrain = generate_terrain(
+                self.np_random, size=n, cell_size=self.cell_size,
+                height_range=self.height_range, rock_density=self.rock_density,
+                start=start, goal=goal)
+
+        # Pad once so the egocentric window never indexes out of bounds.
+        # Outside the map: max slope, rock = True ("wall"), height = nearest edge.
+        p, t = self.radius, self.terrain
+        self._pad_slope = np.pad(t.slope, p, constant_values=self._max_slope_deg)
+        self._pad_rock = np.pad(t.rocks, p, constant_values=True)
+        self._pad_height = np.pad(t.height, p, mode="edge")
+
+        self.pos = start
+        self.goal = goal
+        if self.random_heading:
+            self.heading = int(self.np_random.integers(8))
+        else:
+            self.heading = self._heading_towards_goal()
+        self.battery = float(self.battery_capacity)
+        self.steps = 0
+        self.path = [self.pos]
+        self.stats = dict(energy_used=0.0, blocked=0, unsafe_steps=0, slips=0)
+        return self._obs(), self._info()
+
+    # ------------------------------------------------------------------- step
+    def step(self, action):
+        """Take an action: turn with turn_cost or move with _try_move and base_cost + uphill_cost. 
+        Returns (obs, reward, terminated, truncated, info):
+            obs (dict): observation after the step
+            reward (float): reward for this step
+            terminated (bool): True if the episode has ended (goal reached or battery depleted)
+            truncated (bool): True if the episode was truncated due to max_steps
+            info (dict): additional information"""
+        action = int(action)
+        self.steps += 1
+        energy, blocked, unsafe, slipped = 0.0, False, False, False
+        move = None
+
+        if self.action_mode == "turn":
+            if action == FORWARD:
+                move = DIRS[self.heading]
+            elif action == TURN_LEFT:
+                self.heading = (self.heading - 1) % 8
+                energy = self.turn_cost
+            else:
+                self.heading = (self.heading + 1) % 8
+                energy = self.turn_cost
+        else:
+            self.heading = action
+            move = DIRS[action]
+
+        if move is not None:
+            energy, blocked, unsafe, slipped = self._try_move(move)
+
+        self.battery -= energy
+        self.stats["energy_used"] += energy
+        self.stats["blocked"] += blocked
+        self.stats["unsafe_steps"] += unsafe
+        self.stats["slips"] += slipped
+
+        reached = self._dist_cells() <= self.goal_tolerance
+        depleted = self.battery <= 0.0 and not reached
+        terminated = bool(reached or depleted)
+        truncated = bool(not terminated and self.steps >= self.max_steps)
+
+        reward = (-self.step_penalty
+                  - self.energy_weight * energy
+                  - self.collision_penalty * blocked
+                  - self.unsafe_penalty * unsafe
+                  + (self.goal_bonus if reached else 0.0)
+                  - (self.depletion_penalty if depleted else 0.0))
+
+        info = self._info()
+        info.update(success=bool(reached), depleted=bool(depleted))
+        return self._obs(), float(reward), terminated, truncated, info
+
+    # -------------------------------------------------------------- dynamics
+    def _try_move(self, move):
+        """Attempt to move one cell. Blocked move with base_cost x distance. 
+        Otherwise, energy = base_cost x distance + uphill_cost x height gain. Slipping is possible on steep slopes. Update self.pos and self.path if move succeeds.
+        Returns (energy, blocked, unsafe, slipped):
+            energy (float): energy spent on this move
+            blocked (bool): True if move was blocked by rock or map edge
+            unsafe (bool): True if move ended on a cell with slope > unsafe_slope_deg
+            slipped (bool): True if move was blocked by slipping on a steep slope"""
+        r, c = self.pos
+        nr, nc = r + int(move[0]), c + int(move[1])
+        step_len = math.hypot(*move) * self.cell_size
+
+        in_bounds = 0 <= nr < self.size and 0 <= nc < self.size
+        if not in_bounds or self.terrain.rocks[nr, nc]:
+            # Bumped into a rock or the map edge: stay put, waste some energy.
+            return self.base_cost * step_len, True, False, False
+
+        rise = self.terrain.height[nr, nc] - self.terrain.height[r, c]
+        energy = self.base_cost * step_len + self.uphill_cost * max(rise, 0.0)
+        dest_slope = self.terrain.slope[nr, nc]
+
+        if (self.slip_prob > 0 and dest_slope > self.slip_slope_deg
+                and self.np_random.random() < self.slip_prob):
+            return energy, False, False, True      # slid back: energy spent, no progress
+
+        self.pos = (nr, nc)
+        self.path.append(self.pos)
+        return energy, False, bool(dest_slope > self.unsafe_slope_deg), False
+
+    # ----------------------------------------------------------- observation
+    def _goal_vector(self):
+        """
+        Computes offset from rover to goal
+        Returns (dr, dc, dist):
+            dr (int): row offset to goal
+            dc (int): column offset to goal
+            dist (float): Euclidean distance to goal
+        """
+        dr, dc = self.goal[0] - self.pos[0], self.goal[1] - self.pos[1]
+        return dr, dc, math.hypot(dr, dc)
+
+    def _heading_towards_goal(self):
+        """
+        Finds the compass heading (0-7) that points towards the goal from the current position.
+        Returns (int): compass heading index (0 = north, 1 = northeast, ...)
+        """
+        dr, dc, _ = self._goal_vector()
+        goal_angle = math.atan2(dc, -dr) # 0 = north, clockwise positive
+        return int(round(goal_angle / (math.pi / 4))) % 8
+
+    def _dist_cells(self):
+        """
+        Computes the Manhattan distance in cells from the current position to the goal.
+        Returns (int): The Manhattan distance.
+        """
+        return max(abs(self.goal[0] - self.pos[0]), abs(self.goal[1] - self.pos[1]))
+
+    def _obs(self):
+        """
+        Builds the observation dictionary containing the rover's state vector and the egocentric patch of terrain around it.
+        Returns (dict): observation with keys "vector" and "patch"
+        """
+        r, c = self.pos
+        dr, dc, dist = self._goal_vector()
+        heading_angle = self.heading * math.pi / 4
+        rel_bearing = _wrap(math.atan2(dc, -dr) - heading_angle)
+        vector = np.array([
+            r / (self.size - 1), c / (self.size - 1),           # position in [0, 1]
+            math.sin(heading_angle), math.cos(heading_angle),
+            max(self.battery, 0.0) / self.battery_capacity,     # battery fraction
+            dist / self._max_dist,                              # goal distance
+            math.sin(rel_bearing), math.cos(rel_bearing),       # goal direction
+        ], dtype=np.float32)
+
+        # Padded array index (r, c) is the window's top-left corner.
+        w = self.window
+        sl = (slice(r, r + w), slice(c, c + w))
+        slope = np.clip(self._pad_slope[sl] / self._max_slope_deg, 0, 1)
+        rocks = self._pad_rock[sl].astype(np.float32)
+        rel_h = np.clip((self._pad_height[sl] - self.terrain.height[r, c])
+                        / self._rel_height_scale, -1, 1)
+        patch = np.stack([slope, rocks, rel_h]).astype(np.float32)
+        return {"vector": vector, "patch": patch}
+
+    def _info(self):
+        """
+        Collects and returns additional information about the rover's state, including position, goal, battery level, heading, distance to goal, and statistics.
+        Returns (dict): info dictionary with keys "pos", "goal", "battery", "
+        """
+        return dict(pos=self.pos, goal=self.goal, battery=self.battery,
+                    heading=self.heading, goal_distance=self._goal_vector()[2],
+                    **self.stats)
+
+    # ---------------------------------------------------------------- render
+    def render(self):
+        if self.render_mode != "rgb_array":
+            return None
+        from env.render import render_rgb
+        return render_rgb(self)
