@@ -14,6 +14,6 @@ Columns
 - Success: share of maps where the rover reached the goal
 - Steps, Path, Energy: averages over successful episodes only
 - Energy vs A*: mean per-map energy ratio on maps both agents solved (lower is better, 1.00x is A*)
-- Collisions, Unsafe steps:** averages per episode, over all episodes
+- Collisions, Unsafe steps: averages per episode, over all episodes
 
 Reproduce with `python -m experiments.eval_baselines`.
