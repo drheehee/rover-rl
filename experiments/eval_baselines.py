@@ -68,33 +68,43 @@ def summarize(rows, astar_by_seed):
 
 def fmt(value, kind):
     if isinstance(value, float) and math.isnan(value):
-        return "n/a"
-    return {"pct": f"{value:.0%}", "ratio": f"{value:.3f}"}.get(kind, f"{value:.2f}")
+        return "—"
+    return {"pct": f"{value:.0%}", "ratio": f"{value:.2f}×",
+            "one": f"{value:.1f}", "two": f"{value:.2f}"}[kind]
 
 
 def write_markdown(table, path):
     columns = [  # (key, header, format)
-        ("success_rate", "Success rate", "pct"),
-        ("mean_steps", "Mean steps", "num"),
-        ("mean_path_length_m", "Mean path length (m)", "num"),
-        ("mean_energy", "Mean energy", "num"),
+        ("success_rate", "Success", "pct"),
+        ("mean_steps", "Steps", "one"),
+        ("mean_path_length_m", "Path (m)", "one"),
+        ("mean_energy", "Energy", "one"),
         ("energy_vs_astar", "Energy vs A*", "ratio"),
-        ("collisions_per_episode", "Collisions / episode", "num"),
-        ("unsafe_steps_per_episode", "Unsafe steps / episode", "num"),
+        ("collisions_per_episode", "Collisions", "two"),
+        ("unsafe_steps_per_episode", "Unsafe steps", "two"),
     ]
-    lines = ["# Baseline results", "",
-             f"{N_MAPS} held-out maps (seeds {FIRST_SEED} to {FIRST_SEED + N_MAPS - 1}), "
-             "`action_mode=\"move8\"`, default energy model and rock density.", "",
-             "| Agent | " + " | ".join(h for _, h, _ in columns) + " |",
-             "|---" * (len(columns) + 1) + "|"]
-    for name, row in table.items():
-        cells = [fmt(row[key], kind) for key, _, kind in columns]
-        lines.append(f"| {name} | " + " | ".join(cells) + " |")
-    lines += ["",
-              "Steps, path length and energy are averages over successful episodes. "
-              "Energy vs A* is the mean per-map ratio on maps both agents solved.",
-              "",
-              "Reproduce with `python -m experiments.eval_baselines`."]
+    header = ["Agent"] + [h for _, h, _ in columns]
+    rows = [[name] + [fmt(row[key], kind) for key, _, kind in columns]
+            for name, row in table.items()]
+    widths = [max(len(r[i]) for r in [header] + rows) for i in range(len(header))]
+
+    def line(cells):   # first column left-aligned, the rest right-aligned
+        padded = [cells[0].ljust(widths[0])] + [c.rjust(w) for c, w in zip(cells[1:], widths[1:])]
+        return "| " + " | ".join(padded) + " |"
+
+    divider = "| " + " | ".join(["-" * widths[0]] + ["-" * (w - 1) + ":" for w in widths[1:]]) + " |"
+    lines = [
+        "# Baseline results", "",
+        f"- Maps: {N_MAPS} held-out, seeds {FIRST_SEED} to {FIRST_SEED + N_MAPS - 1}",
+        "- Actions: `move8`, default energy model and rock density", "",
+        line(header), divider, *[line(r) for r in rows], "",
+        "Columns", "",
+        "- Success: share of maps where the rover reached the goal",
+        "- Steps, Path, Energy: averages over successful episodes only",
+        "- Energy vs A*: mean per-map energy ratio on maps both agents solved (lower is better, 1.00x is A*)",
+        "- Collisions, Unsafe steps: averages per episode, over all episodes", "",
+        "Reproduce with `python -m experiments.eval_baselines`.",
+    ]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n")
 
