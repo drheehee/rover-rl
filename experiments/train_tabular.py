@@ -32,6 +32,7 @@ EPISODES = 2000
 ALPHA, GAMMA, EPSILON = 0.1, 0.99, 0.1
 N_SEEDS = 5
 SMOOTH = 50 # moving-average window for the curves
+LAST = 200 # 'train' columns average the last LAST training episodes
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS, DOCS = ROOT / "results", ROOT / "docs"
@@ -101,6 +102,41 @@ def moving_average(x, window):
     """Returns a moving average of x with the specified window size."""
     return np.convolve(x, np.ones(window) / window, mode="valid")
 
+def write_markdown(summary, ref, path):
+    columns = [  # (key, header, format)
+        ("success", "Greedy success", "{:.0%}"),
+        ("energy", "Greedy energy", "{:.1f}"),
+        ("unsafe", "Train unsafe / ep", "{:.2f}"),
+        ("ret", "Train return", "{:.1f}"),
+        ("to90", "Eps to 90%", "{:.0f}"),
+    ]
+    header = ["Algo"] + [h for _, h, _ in columns]
+    rows = [[row["algo"]] + [fmt.format(row[key]) for key, _, fmt in columns] for row in summary]
+    widths = [max(len(r[i]) for r in [header] + rows) for i in range(len(header))]
+
+    def line(cells):   # first column left-aligned, the rest right-aligned
+        padded = [cells[0].ljust(widths[0])] + [c.rjust(w) for c, w in zip(cells[1:], widths[1:])]
+        return "| " + " | ".join(padded) + " |"
+
+    divider = "| " + " | ".join(["-" * widths[0]] + ["-" * (w - 1) + ":" for w in widths[1:]]) + " |"
+    lines = [
+        "# Tabular control results", "",
+        f"- Map: {SIZE}x{SIZE}, map seed {MAP_SEED}, height range {HEIGHT_RANGE} m, "
+        f"rock density {ROCK_DENSITY}, `move8` actions",
+        f"- Runs: {N_SEEDS} seeds per algorithm, {EPISODES} episodes each",
+        f"- Learning: alpha={ALPHA}, gamma={GAMMA}, epsilon={EPSILON} (constant)", "",
+        line(header), divider, *[line(r) for r in rows], "",
+        "Columns", "",
+        "- Greedy success, Greedy energy: the final learned policy with no exploration, averaged over seeds",
+        f"- Train unsafe / ep, Train return: averages over the last {LAST} training episodes (epsilon-greedy)",
+        f"- Eps to 90%: first episode where the {SMOOTH}-episode moving average of success reaches 90%", "",
+        f"A* reference on this map: energy {ref['energy']:.1f}, return {ref['ret']:.1f}, "
+        f"{ref['unsafe']} unsafe step(s).", "",
+        "Reproduce with `python -m experiments.train_tabular`.",
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")
+
 
 if __name__ == "__main__":
     env, terrain = make_env()
@@ -130,22 +166,30 @@ if __name__ == "__main__":
         w = csv.DictWriter(f, fieldnames=list(runs[0].keys()))
         w.writeheader(); w.writerows(runs)
 
-    print(f"\n{'algo':11}{'greedy success':>16}{'greedy energy':>15}"
-          f"{'train unsafe/ep':>17}{'train return':>14}{'eps to 90%':>12}")
+    summary = []
     for cls in algos:
         name = cls.name
         mine = [r for r in runs if r["algo"] == name]
-        last = slice(-200, None)                                   # last 200 training episodes
-        unsafe = np.mean([l["unsafe"][last].mean() for l in logs[name]])
-        ret = np.mean([l["return"][last].mean() for l in logs[name]])
+        last = slice(-LAST, None)
         to90 = []
         for l in logs[name]:
             ma = moving_average(l["success"], SMOOTH)
             hit = np.flatnonzero(ma >= 0.9)
             to90.append(hit[0] + SMOOTH if len(hit) else np.nan)
-        print(f"{name:11}{np.mean([r['success'] for r in mine]):>16.0%}"
-              f"{np.mean([r['energy'] for r in mine]):>15.1f}{unsafe:>17.2f}{ret:>14.1f}"
-              f"{np.nanmean(to90):>12.0f}")
+        summary.append(dict(
+            algo=name,
+            success=np.mean([r["success"] for r in mine]),
+            energy=np.mean([r["energy"] for r in mine]),
+            unsafe=np.mean([l["unsafe"][last].mean() for l in logs[name]]),
+            ret=np.mean([l["return"][last].mean() for l in logs[name]]),
+            to90=np.nanmean(to90)))
+
+    print(f"\n{'algo':11}{'greedy success':>16}{'greedy energy':>15}"
+          f"{'train unsafe/ep':>17}{'train return':>14}{'eps to 90%':>12}")
+    for r in summary:
+        print(f"{r['algo']:11}{r['success']:>16.0%}{r['energy']:>15.1f}{r['unsafe']:>17.2f}"
+              f"{r['ret']:>14.1f}{r['to90']:>12.0f}")
+    write_markdown(summary, ref, DOCS / "tabular_table.md")
 
     # ---- learning curves ----
     fig, ax = plt.subplots(1, 3, figsize=(16, 4.4))
@@ -169,4 +213,4 @@ if __name__ == "__main__":
     DOCS.mkdir(parents=True, exist_ok=True)
     out = DOCS / "tabular_learning_curves.png"
     fig.savefig(out, dpi=110, bbox_inches="tight")
-    print(f"\nsaved {out.relative_to(ROOT)} and results/tabular_runs.csv")
+    print(f"\nsaved {out.relative_to(ROOT)}, docs/tabular_table.md and results/tabular_runs.csv")
