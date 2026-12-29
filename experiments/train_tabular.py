@@ -59,6 +59,9 @@ def state_of(env):
 def train(agent_cls, seed):
     """
     Trains an agent of the specified class on the fixed map.
+    Args: 
+        agent_cls: the class of the agent to train
+        seed (int): the random seed for reproducibility
     Returns (agent, log): the trained agent and a dictionary of training logs.
     """
     env, terrain = make_env()
