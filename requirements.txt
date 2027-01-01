@@ -4,3 +4,4 @@ matplotlib
 pillow
 pytest
 scipy
+torch
